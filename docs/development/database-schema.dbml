@@ -3727,6 +3727,8 @@ table message_plugins {
     user_id [name: 'message_plugins_user_id_idx']
     tool_call_id [name: 'message_plugins_tool_call_id_idx']
     workspace_id [name: 'message_plugins_workspace_id_idx']
+    user_id [name: 'message_plugins_user_id_with_files_idx']
+    workspace_id [name: 'message_plugins_workspace_id_with_files_idx']
   }
 }
 
