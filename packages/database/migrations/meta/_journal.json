@@ -1806,6 +1806,13 @@
       "when": 1798125147335,
       "tag": "0257_files_ref",
       "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1798166923759,
+      "tag": "0258_generation_async_task_index",
+      "breakpoints": true
     }
   ],
   "version": "6"
