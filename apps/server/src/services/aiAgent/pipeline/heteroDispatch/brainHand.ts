@@ -1,5 +1,13 @@
-import { buildHeterogeneousSystemPrompt } from '@lobechat/heterogeneous-agents';
-import type { ExecAgentResult, HeteroHandTarget } from '@lobechat/types';
+import {
+  buildBrainExecPrompt,
+  buildHeterogeneousSystemPrompt,
+} from '@lobechat/heterogeneous-agents';
+import type {
+  DeviceClient,
+  ExecAgentResult,
+  HeteroBrainExecTarget,
+  HeteroHandTarget,
+} from '@lobechat/types';
 import {
   ChatErrorType,
   getWorkingDirSessionPath,
@@ -36,7 +44,7 @@ import { resolveDeviceWorkingDirectoryConfig } from '../../resolveDeviceWorkingD
 import type { ExecRunContext } from '../../types';
 import { registerDeviceRunWorkingDirectory } from '../deviceRunWorkingDirectory';
 import { traceHeteroStage } from '../sendTracing';
-import { checkHandProxySupport } from '../shareHeteroGate';
+import { checkBrainExecSupport, checkHandProxySupport } from '../shareHeteroGate';
 import { joinSystemContext } from '../viewedTaskContext';
 import { recordHeteroDeviceRoute } from './deviceRoute';
 import type { PreparedHeteroRun } from './prepare';
@@ -94,18 +102,44 @@ export const dispatchBrainHandRun = async (
   const { githubToken: _sandboxGithubToken, ...deviceHeteroParams } = heteroParams;
   const { agentId: resolvedAgentId, operationId, topicId } = run;
   const { brainDeviceId, brainDeviceWorkspaceId } = brainRoute;
+  // Converged default: `device-exec` (`lh device exec|read|edit|write|cp` + mandatory
+  // short-lived relay credential). Callers must explicitly request `mode: 'hand-proxy'`
+  // to use the legacy `--tools ""` + `lobe_cc` MCP proxy path.
+  const isDeviceExecMode = brainRoute.mode !== 'hand-proxy';
 
-  const probeBrain = () =>
-    checkHandProxySupport((clientKinds) =>
+  // Fail closed: in `device-exec` mode the Brain CLI retains its native Bash
+  // tool, so raw long-lived OAuth tokens must NEVER enter its environment.
+  if (
+    isDeviceExecMode &&
+    brainRoute.runCredential?.provider === 'claude-code' &&
+    brainRoute.runCredential.secret.type === 'claude-oauth-token'
+  ) {
+    const detail =
+      'Brain-Hand device-exec mode requires a short-lived relay credential and refuses raw OAuth tokens.';
+    log('execAgent: brain-hand device-exec refused raw oauth token for brain %s', brainDeviceId);
+    return failHeteroDispatch(
+      deps,
+      run,
+      { detail, message: detail },
+      { error: detail, message: detail },
+    );
+  }
+
+  const probeBrain = () => {
+    const read = (clientKinds: DeviceClient[]) =>
       deviceGateway.readDeviceSystemInfo(deps.userId, brainDeviceId, brainDeviceWorkspaceId, {
         clientKinds,
-      }),
-    );
+      });
+    return isDeviceExecMode ? checkBrainExecSupport(read) : checkHandProxySupport(read);
+  };
 
-  // Fail closed: a Brain node must advertise `hetero-hand-proxy-v1` so native
-  // local tools are guaranteed stripped before any credential is sent.
-  let handProxySupport = await traceHeteroStage('brain hand_proxy_probe', probeBrain);
-  if (handProxySupport.kind === 'unreachable') {
+  // Fail closed: a Brain node must advertise the required runtime capability
+  // (`hetero-brain-exec-v1` or `hetero-hand-proxy-v1`) before dispatch.
+  let brainSupport = await traceHeteroStage(
+    isDeviceExecMode ? 'brain exec_probe' : 'brain hand_proxy_probe',
+    probeBrain,
+  );
+  if (brainSupport.kind === 'unreachable') {
     const wakeable = await findWakeableManagedDevices(
       { db: deps.db, userId: deps.userId, workspaceId: brainDeviceWorkspaceId },
       [brainDeviceId],
@@ -116,15 +150,18 @@ export const dispatchBrainHandRun = async (
       (await wakeManagedDevice(deps.userId, target, { source: 'hetero_dispatch' })) &&
       (await waitForManagedDeviceOnline(deps.userId, target, { source: 'hetero_dispatch' }))
     ) {
-      handProxySupport = await traceHeteroStage('brain hand_proxy_probe_after_wake', probeBrain);
+      brainSupport = await traceHeteroStage(
+        isDeviceExecMode ? 'brain exec_probe_after_wake' : 'brain hand_proxy_probe_after_wake',
+        probeBrain,
+      );
     }
   }
-  if (handProxySupport.kind !== 'supported') {
+  if (brainSupport.kind !== 'supported') {
     const detail =
-      handProxySupport.kind === 'unreachable'
+      brainSupport.kind === 'unreachable'
         ? 'The coding-plan Brain node is unreachable. Please retry in a moment.'
         : 'The coding-plan Brain node runs a CLI version too old for Brain-Hand isolation.';
-    log('execAgent: brain-hand refused, brain %s is %s', brainDeviceId, handProxySupport.kind);
+    log('execAgent: brain-hand refused, brain %s is %s', brainDeviceId, brainSupport.kind);
     return failHeteroDispatch(
       deps,
       run,
@@ -144,6 +181,7 @@ export const dispatchBrainHandRun = async (
       : handPlan;
 
   let heteroHand: HeteroHandTarget;
+  let handDeviceName: string | undefined;
   let handContextExtra: string | undefined;
   let handWorktreeContext: { activeWorktree?: { path: string; sourceDirectory?: string } } = {};
   let handUncommittedContext: {
@@ -246,6 +284,7 @@ export const dispatchBrainHandRun = async (
     }
 
     const localSandbox = isLocalSandboxEnabled(agentConfig.agencyConfig, effectiveHandPlan.target);
+    handDeviceName = handDevice?.friendlyName || handDevice?.hostname || undefined;
     heteroHand = {
       deviceId: handDeviceId,
       ...(handDeviceWorkspaceId ? { deviceWorkspaceId: handDeviceWorkspaceId } : {}),
@@ -271,14 +310,40 @@ export const dispatchBrainHandRun = async (
     heteroHand = { mode: 'none' };
   }
 
+  const brainExec: HeteroBrainExecTarget | undefined = isDeviceExecMode
+    ? {
+        ...(handDeviceName ? { deviceName: handDeviceName } : {}),
+        ...(heteroHand.deviceId ? { handDeviceId: heteroHand.deviceId } : {}),
+        ...(heteroHand.deviceWorkspaceId
+          ? { handDeviceWorkspaceId: heteroHand.deviceWorkspaceId }
+          : {}),
+        ...(heteroHand.workingDirectory
+          ? { handWorkingDirectory: heteroHand.workingDirectory }
+          : {}),
+        mode: heteroHand.mode,
+      }
+    : undefined;
+
   // Persist the authoritative Hand target on the durable operation row BEFORE
-  // dispatching to the Brain so every `aiAgent.heteroToolExec` call reads it
-  // strictly from server state.
+  // dispatching to the Brain so tool bridges / inspectors can read it from server state.
   await new AgentOperationModel(deps.db, deps.userId, deps.workspaceId).mergeMetadata(operationId, {
     heteroHand,
   });
 
-  const mergedAgentSystemContext = joinSystemContext(agentSystemContext, handContextExtra);
+  const brainSystemPrompt = bareRuntime
+    ? deviceHeteroParams.systemPrompt
+    : buildHeterogeneousSystemPrompt(heteroType, {
+        ...(brainExec ? { brainExec } : { handTools: heteroHand.mode }),
+        systemRole: agentConfig.systemRole,
+      });
+  // For providers that do not take an appended system prompt (e.g. Codex, AGY),
+  // carry the Brain-Hand `lh device` instructions in `systemContext` so Turn 1
+  // still targets the pre-bound Hand device immediately.
+  const effectiveHandContext =
+    brainExec && !brainSystemPrompt
+      ? joinSystemContext(handContextExtra, buildBrainExecPrompt(brainExec))
+      : handContextExtra;
+  const mergedAgentSystemContext = joinSystemContext(agentSystemContext, effectiveHandContext);
   const brainSystemContext = buildRemoteDeviceHeteroContext({
     ...handWorktreeContext,
     ...handUncommittedContext,
@@ -299,12 +364,6 @@ export const dispatchBrainHandRun = async (
           repos: bareRuntime ? undefined : topicRepos,
         })
       : undefined;
-  const brainSystemPrompt = bareRuntime
-    ? deviceHeteroParams.systemPrompt
-    : buildHeterogeneousSystemPrompt(heteroType, {
-        handTools: heteroHand.mode,
-        systemRole: agentConfig.systemRole,
-      });
 
   const dispatchedAt = new Date();
   const runAccountRecorded = brainRoute.planPurchaseId
@@ -326,11 +385,11 @@ export const dispatchBrainHandRun = async (
       ...deviceHeteroParams,
       agentId: resolvedAgentId,
       args: heteroExecArgs,
-      clientKinds: handProxySupport.clientKinds,
+      ...(brainExec ? { brainExec } : { handTools: heteroHand.mode }),
+      clientKinds: brainSupport.clientKinds,
       // Brain always spawns in its own isolated empty directory (`resolveBrainScratchCwd`).
       cwd: undefined,
       deviceId: brainDeviceId,
-      handTools: heteroHand.mode,
       ingestWorkspaceId: deps.workspaceId,
       resumeFallbackSystemContext: brainResumeFallbackSystemContext,
       ...(brainRoute.runCredential && { runCredential: brainRoute.runCredential }),
